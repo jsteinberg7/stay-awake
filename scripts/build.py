@@ -44,15 +44,17 @@ def main():
     for architecture in ("arm64", "x86_64"):
         binary = APP.parent / ("StayAwake-" + architecture)
         subprocess.run(["xcrun", "swiftc", "-O", "-target", architecture + "-apple-macos12.0",
-                        "-framework", "AppKit", str(ROOT / "src/main.swift"), "-o", str(binary)], check=True)
+                        "-framework", "AppKit", str(ROOT / "src/main.swift"), str(ROOT / "src/TouchIDSupport.swift"), "-o", str(binary)], check=True)
         slices.append(str(binary))
     subprocess.run(["xcrun", "lipo", "-create", *slices, "-output", str(binaries / "StayAwake")], check=True)
     (resources / "controller.sh").write_text(controller_source())
+    shutil.copyfile(ROOT / "src/enable-touch-id.sh", resources / "enable-touch-id.sh")
     info_path = APP / "Contents/Info.plist"
     info = dict(CFBundleIdentifier="io.github.stay-awake.app",
                 CFBundleName="Stay Awake", CFBundleDisplayName="Stay Awake",
                 CFBundleExecutable="StayAwake", CFBundlePackageType="APPL",
-                CFBundleShortVersionString="1.1.0", CFBundleVersion="4",
+                CFBundleShortVersionString="1.3.1", CFBundleVersion="7",
+                NSSystemAdministrationUsageDescription="Stay Awake needs permission to enable Touch ID for administrator approval. This also enables Touch ID for other sudo commands.",
                 NSPrincipalClass="NSApplication", NSHighResolutionCapable=True,
                 LSApplicationCategoryType="public.app-category.utilities",
                 LSMinimumSystemVersion="12.0",
@@ -81,7 +83,8 @@ def main():
     if args.test_ui:
         test_binary = APP.parent / "DurationControlsSmoke"
         subprocess.run(["xcrun", "swiftc", "-D", "UI_SMOKE_TEST", "-framework", "AppKit",
-                        str(ROOT / "src/main.swift"), str(ROOT / "tests/DurationControlsSmoke.swift"),
+                        str(ROOT / "src/main.swift"), str(ROOT / "src/TouchIDSupport.swift"),
+                        str(ROOT / "tests/DurationControlsSmoke.swift"), str(ROOT / "tests/TouchIDSmoke.swift"),
                         "-o", str(test_binary)], check=True)
         subprocess.run([str(test_binary)], check=True)
 

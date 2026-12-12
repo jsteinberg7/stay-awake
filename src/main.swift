@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 
 @MainActor
 final class DurationComponent: NSStackView, NSTextFieldDelegate {
@@ -80,6 +81,54 @@ final class DurationComponent: NSStackView, NSTextFieldDelegate {
     }
 }
 
+// The daemon's installed deadline is the source of truth, including after relaunch.
+struct TimerSession: Equatable {
+    let deadline: Date
+    let sameBoot: Bool
+
+    func remaining(at now: Date) -> Int {
+        guard sameBoot else { return 0 }
+        return Int(max(0, ceil(deadline.timeIntervalSince(now))))
+    }
+
+    static let plistURL = URL(fileURLWithPath: "/Library/LaunchDaemons/io.github.stay-awake.timer.plist")
+    static let currentBoot: String = {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
+        process.arguments = ["-n", "kern.bootsessionuuid"]
+        process.standardOutput = output
+        do {
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return "" }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch { return "" }
+    }()
+
+    static func decode(_ data: Data, currentBoot: String) throws -> TimerSession {
+        let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let dictionary = plist as? [String: Any],
+              dictionary["Label"] as? String == "io.github.stay-awake.timer",
+              let arguments = dictionary["ProgramArguments"] as? [String], arguments.count == 6,
+              arguments[0] == "/bin/sh", arguments[1] == "-c", arguments[3] == "stay-awake-timer",
+              let epoch = Double(arguments[4]), epoch.isFinite, epoch > 0, epoch < 253402300800,
+              !currentBoot.isEmpty, !arguments[5].isEmpty else {
+            throw NSError(domain: "StayAwake", code: 1)
+        }
+        return TimerSession(deadline: Date(timeIntervalSince1970: epoch), sameBoot: arguments[5] == currentBoot)
+    }
+
+    static func read() throws -> TimerSession? {
+        do {
+            return try decode(Data(contentsOf: plistURL), currentBoot: currentBoot)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return nil
+        }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
@@ -87,6 +136,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let minutes = DurationComponent(label: "Minutes", maximum: 59, initial: 0)
     let startButton = NSButton(title: "Start", target: nil, action: nil)
     let status = NSTextField(wrappingLabelWithString: "Sleep will turn back on automatically.")
+
+    let titleLabel = NSTextField(labelWithString: "Keep your Mac awake for")
+    let subtitle = NSTextField(labelWithString: "Keep working, even with the lid closed.")
+    let countdown = NSTextField(labelWithString: "00:00:00")
+    let countdownCaption = NSTextField(labelWithString: "remaining")
+    let durationView = NSStackView()
+    let countdownView = NSStackView()
+    let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    var refreshTimer: Timer?
+    var session: TimerSession?
+    var editingDuration = false
+    var idleStatus = "Sleep will turn back on automatically."
+    var sessionReader: () throws -> TimerSession? = { try TimerSession.read() }
+    var controllerRunner: ((String) -> Bool)?
+    var operationInProgress = false
+    var authorizationChoice: (() -> ApprovalMethod)?
+    var touchIDRunner: ((String, [String], @escaping (TouchIDResult) -> Void) -> Void)?
+    var passwordRunner: ((String) -> Bool)?
+    var fallbackChoice: (() -> Bool)?
 
     var durationSeconds: Int? {
         guard let h = hours.value, let m = minutes.value else { return nil }
@@ -97,6 +166,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         let appMenu = NSMenu()
+        let touchIDItem = appMenu.addItem(withTitle: "Use Touch ID for Approval…", action: #selector(enableTouchID), keyEquivalent: "")
+        touchIDItem.target = self
+        let passwordItem = appMenu.addItem(withTitle: "Use Password for Approval", action: #selector(usePassword), keyEquivalent: "")
+        passwordItem.target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Stay Awake", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let appItem = NSMenuItem()
         appItem.submenu = appMenu
@@ -119,11 +193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.delegate = self
         let content = window.contentView!
 
-        let title = NSTextField(labelWithString: "Keep your Mac awake for")
+        let title = titleLabel
         title.font = .systemFont(ofSize: 17, weight: .semibold)
-        let subtitle = NSTextField(labelWithString: "Keep working, even with the lid closed.")
         subtitle.textColor = .secondaryLabelColor
-        let duration = NSStackView(views: [hours, minutes])
+        let duration = durationView
+        duration.addArrangedSubview(hours)
+        duration.addArrangedSubview(minutes)
         duration.orientation = .horizontal
         duration.spacing = 24
         duration.alignment = .top
@@ -131,23 +206,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.textColor = .secondaryLabelColor
         status.preferredMaxLayoutWidth = 352
 
-        let stopButton = NSButton(title: "Stop", target: self, action: #selector(stop))
+        countdown.font = .monospacedDigitSystemFont(ofSize: 44, weight: .medium)
+        countdown.setAccessibilityLabel("Time remaining")
+        countdownCaption.font = .systemFont(ofSize: 12)
+        countdownCaption.textColor = .secondaryLabelColor
+        countdownView.orientation = .vertical
+        countdownView.alignment = .leading
+        countdownView.spacing = 2
+        countdownView.addArrangedSubview(countdown)
+        countdownView.addArrangedSubview(countdownCaption)
+        countdownView.isHidden = true
+
+        stopButton.target = self
+        stopButton.action = #selector(stop)
         stopButton.bezelStyle = .rounded
-        let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancel))
+        cancelButton.target = self
+        cancelButton.action = #selector(cancel)
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
         startButton.bezelStyle = .rounded
         startButton.target = self
         startButton.action = #selector(start)
         startButton.keyEquivalent = "\r"
-        startButton.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        startButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 80).isActive = true
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let buttons = NSStackView(views: [stopButton, spacer, cancelButton, startButton])
         buttons.orientation = .horizontal
         buttons.spacing = 8
 
-        for view in [title, subtitle, duration, status, buttons] {
+        for view in [title, subtitle, duration, countdownView, status, buttons] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -158,6 +246,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
             duration.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             duration.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 24),
+            countdownView.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            countdownView.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 18),
             status.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             status.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             status.topAnchor.constraint(equalTo: duration.bottomAnchor, constant: 18),
@@ -168,9 +258,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hours.onChange = { [weak self] in self?.durationChanged() }
         minutes.onChange = { [weak self] in self?.durationChanged() }
         durationChanged()
+        refreshSession()
+        let timer = Timer(timeInterval: 1, target: self, selector: #selector(timerFired(_:)),
+                          userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        refreshTimer = timer
         window.center()
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(hours.field)
+        if session == nil { window.makeFirstResponder(hours.field) }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -181,54 +276,253 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         minutes.field.isEnabled = !atMaximum
         minutes.stepper.isEnabled = !atMaximum
         startButton.isEnabled = durationSeconds != nil
+        guard session == nil || editingDuration else { return }
         status.stringValue = durationSeconds == nil
             ? "Choose a duration between 1 minute and 7 days."
-            : "Sleep will turn back on automatically."
+            : idleStatus
     }
 
-    @objc private func start() {
-        guard window.makeFirstResponder(nil), let seconds = durationSeconds else { return }
-        guard runController("start \(seconds)") else { return }
-        let end = Date().addingTimeInterval(TimeInterval(seconds))
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        status.stringValue = "Awake until \(formatter.string(from: end)). You can close this window."
-    }
-
-    @objc private func stop() {
-        if runController("stop") { status.stringValue = "Normal sleep is back on." }
-    }
-
-    @objc private func cancel() { NSApp.terminate(nil) }
-
-    private func runController(_ arguments: String) -> Bool {
-        guard let path = Bundle.main.path(forResource: "controller", ofType: "sh") else {
-            showError("The app is missing its timer controller. Please reinstall Stay Awake.")
-            return false
+    @objc func start() {
+        guard !operationInProgress else { return }
+        if session != nil && !editingDuration {
+            editingDuration = true
+            renderSession()
+            window.makeFirstResponder(hours.field)
+            return
         }
-        let quotedPath = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let command = "/bin/sh \(quotedPath) \(arguments)"
+        guard window.makeFirstResponder(nil), let seconds = durationSeconds else { return }
+        runController("start \(seconds)") { success in
+            if success {
+                self.editingDuration = false
+                self.idleStatus = "Sleep will turn back on automatically."
+            }
+            self.refreshSession()
+        }
+    }
+
+    @objc func stop() {
+        runController("stop") { success in
+            if success { self.editingDuration = false }
+            self.refreshSession()
+            if success {
+                self.idleStatus = "Normal sleep is back on."
+                self.status.stringValue = self.idleStatus
+            }
+        }
+    }
+
+    @objc func cancel() {
+        guard !operationInProgress else { return }
+        if editingDuration && session != nil {
+            editingDuration = false
+            renderSession()
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
+    @objc private func timerFired(_ timer: Timer) { refreshSession() }
+
+    func refreshSession(now: Date = Date()) {
+        do {
+            let previous = session
+            session = try sessionReader()
+            if session == nil { editingDuration = false }
+            if previous != nil && session == nil {
+                idleStatus = "Session ended. Choose a duration to start again."
+            }
+            renderSession(now: now)
+        } catch {
+            // Preserve the last known session if its file cannot be read.
+            renderSession(now: now)
+            status.stringValue = "Could not read timer status. Reopen the app to try again."
+        }
+    }
+
+    func renderSession(now: Date = Date()) {
+        defer {
+            stopButton.isEnabled = !operationInProgress
+            cancelButton.isEnabled = !operationInProgress
+            hours.field.isEnabled = !operationInProgress
+            hours.stepper.isEnabled = !operationInProgress
+            if operationInProgress {
+                startButton.isEnabled = false
+                minutes.field.isEnabled = false
+                minutes.stepper.isEnabled = false
+                status.stringValue = "Waiting for approval…"
+            }
+        }
+        let showingCountdown = session != nil && !editingDuration
+        durationView.isHidden = showingCountdown
+        countdownView.isHidden = !showingCountdown
+        titleLabel.stringValue = session == nil ? "Keep your Mac awake for" : "Stay Awake is on"
+        titleLabel.textColor = session == nil ? .labelColor : .systemGreen
+        subtitle.stringValue = session == nil
+            ? "Keep working, even with the lid closed."
+            : (editingDuration ? "Choose a new duration. Your timer stays on." : "Your Mac is staying awake.")
+        startButton.title = showingCountdown ? "Change Duration…" : "Start"
+        startButton.keyEquivalent = showingCountdown ? "" : "\r"
+        cancelButton.title = showingCountdown ? "Close" : "Cancel"
+        durationChanged()
+        if showingCountdown { startButton.isEnabled = true }
+        guard let session else {
+            window.title = "Stay Awake"
+            return
+        }
+        let remaining = session.remaining(at: now)
+        let time = String(format: "%02d:%02d:%02d", remaining / 3600, remaining / 60 % 60, remaining % 60)
+        countdown.stringValue = time
+        window.title = "Stay Awake · \(time)"
+        if remaining == 0 {
+            titleLabel.stringValue = "Finishing Stay Awake"
+            titleLabel.textColor = .labelColor
+            subtitle.stringValue = "Waiting for normal sleep to return."
+            countdownCaption.stringValue = "time remaining"
+            if !editingDuration { status.stringValue = "Restoring sleep settings. You can also press Stop." }
+        } else {
+            countdownCaption.stringValue = "remaining"
+            if !editingDuration {
+                let formatter = DateFormatter()
+                formatter.dateStyle = .medium
+                formatter.timeStyle = .short
+                status.stringValue = "Until \(formatter.string(from: session.deadline)). Closing this window keeps the timer running."
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { refreshTimer?.invalidate() }
+
+    @objc private func enableTouchID() {
+        guard !operationInProgress else { return }
+        _ = configureTouchID()
+    }
+
+    @objc private func usePassword() {
+        guard !operationInProgress else { return }
+        UserDefaults.standard.set(false, forKey: "useTouchID")
+    }
+
+    private func configureTouchID() -> ApprovalMethod {
+        guard TouchIDSupport.isAvailable else {
+            showError("Touch ID is unavailable. Set up a fingerprint in System Settings, or use password approval.")
+            return .cancel
+        }
+        let configured = TouchIDSupport.isConfigured
+        let alert = NSAlert()
+        alert.messageText = "Use Touch ID for Stay Awake?"
+        alert.informativeText = configured
+            ? "Approve Start and Stop with your fingerprint. You can switch back to password approval from the Stay Awake menu."
+            : "One-time setup enables Touch ID for Stay Awake and other sudo commands on this Mac. macOS will ask for your administrator password and permission for Stay Awake to administer this Mac. Your password is never stored."
+        alert.addButton(withTitle: configured ? "Use Touch ID" : "Enable Touch ID")
+        alert.addButton(withTitle: "Use Password")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            if !configured {
+                guard let path = Bundle.main.path(forResource: "enable-touch-id", ofType: "sh") else {
+                    showError("The app is missing Touch ID setup. Please reinstall Stay Awake.")
+                    return .cancel
+                }
+                guard runPasswordCommand("/bin/sh " + shellQuote(path), errorTitle: "Couldn’t enable Touch ID") else { return .cancel }
+                guard TouchIDSupport.isConfigured else {
+                    showError("Touch ID setup could not be verified. You can still use password approval.")
+                    return .cancel
+                }
+            }
+            UserDefaults.standard.set(true, forKey: "useTouchID")
+            return .touchID
+        case .alertSecondButtonReturn:
+            UserDefaults.standard.set(false, forKey: "useTouchID")
+            return .password
+        default: return .cancel
+        }
+    }
+
+    private func chooseApproval() -> ApprovalMethod {
+        if let authorizationChoice { return authorizationChoice() }
+        if UserDefaults.standard.object(forKey: "useTouchID") == nil && TouchIDSupport.isAvailable {
+            return configureTouchID()
+        }
+        guard UserDefaults.standard.bool(forKey: "useTouchID") else { return .password }
+        // Keep the explicit password fallback available if biometrics are locked
+        // or another tool has removed the system's Touch ID configuration.
+        return .touchID
+    }
+
+    func runController(_ arguments: String, completion: @escaping (Bool) -> Void) {
+        guard !operationInProgress else { return }
+        if let controllerRunner { completion(controllerRunner(arguments)); return }
+        guard let path = Bundle.main.path(forResource: "controller", ofType: "sh") ??
+                (touchIDRunner != nil ? "/mock/controller.sh" : nil) else {
+            showError("The app is missing its timer controller. Please reinstall Stay Awake.")
+            completion(false)
+            return
+        }
+        operationInProgress = true
+        renderSession()
+        let command = "/bin/sh \(shellQuote(path)) \(arguments)"
+        let finish: (Bool) -> Void = { success in
+            self.operationInProgress = false
+            completion(success)
+            self.renderSession()
+        }
+        switch chooseApproval() {
+        case .cancel: finish(false)
+        case .password: finish(runPasswordCommand(command))
+        case .touchID:
+            let runner = touchIDRunner ?? TouchIDSupport.run
+            runner(path, arguments.split(separator: " ").map(String.init)) { result in
+                switch result {
+                case .success: finish(true)
+                case .controllerFailed(let message):
+                    finish(false)
+                    self.showError(message)
+                case .notAuthorized:
+                    // No automatic retry: canceling biometrics must not start a
+                    // password prompt or silently repeat a privileged operation.
+                    let usePassword: Bool
+                    if let fallbackChoice = self.fallbackChoice {
+                        usePassword = fallbackChoice()
+                    } else {
+                        let alert = NSAlert()
+                        alert.messageText = "Touch ID approval wasn’t completed"
+                        alert.informativeText = "You can use your administrator password instead, or cancel and try again."
+                        alert.addButton(withTitle: "Cancel")
+                        alert.addButton(withTitle: "Use Password")
+                        usePassword = alert.runModal() == .alertSecondButtonReturn
+                    }
+                    finish(usePassword ? self.runPasswordCommand(command) : false)
+                }
+            }
+        }
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func runPasswordCommand(_ command: String, errorTitle: String = "Couldn’t update sleep settings") -> Bool {
+        if let passwordRunner { return passwordRunner(command) }
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         guard let script = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges") else {
-            showError("Could not request administrator access.")
+            showError("Could not request administrator access.", title: errorTitle)
             return false
         }
         var error: NSDictionary?
         script.executeAndReturnError(&error)
         if let error {
             if (error[NSAppleScript.errorNumber] as? Int) != -128 {
-                showError(error[NSAppleScript.errorMessage] as? String ?? "Could not change the sleep setting.")
+                showError(error[NSAppleScript.errorMessage] as? String ?? "Could not complete the request.", title: errorTitle)
             }
             return false
         }
         return true
     }
 
-    private func showError(_ message: String) {
+    private func showError(_ message: String, title: String = "Couldn’t update sleep settings") {
         let alert = NSAlert()
-        alert.messageText = "Couldn’t update sleep settings"
+        alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.beginSheetModal(for: window)
@@ -237,6 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        refreshSession()
         window.makeKeyAndOrderFront(nil)
         return true
     }
@@ -248,11 +543,14 @@ MainActor.assumeIsolated {
     let delegate = AppDelegate()
     application.delegate = delegate
 #if UI_SMOKE_TEST
+    delegate.sessionReader = { nil }
+    delegate.controllerRunner = { _ in false }
     application.finishLaunching()
     if delegate.window == nil {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
     }
     runUISmokeTests(delegate)
+    runTouchIDSmokeTests(delegate)
 #else
     withExtendedLifetime(delegate) { application.run() }
 #endif

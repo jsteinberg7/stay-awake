@@ -4,9 +4,15 @@ A tiny Mac app that asks how long to keep your laptop running, even with the lid
 
 1. Open Spotlight and search **Stay Awake** or **caffeinate**.
 2. Choose **Hours** and **Minutes** with the native up/down controls, then click **Start**. You can also use the arrow keys or enter numbers directly.
-3. Approve the macOS administrator prompt.
+3. Choose **Enable Touch ID** for fingerprint approval, or **Use Password**. Touch ID setup asks for your administrator password and macOS administration permission once.
 
-Normal sleep returns automatically when time is up. Open the app again to change the duration or press **Stop** to end early. Closing the app does not cancel the timer. Restarting the Mac ends the session.
+After approval, the app shows **Stay Awake is on** and a live countdown. Reopening the app shows the time remaining in the same session. Choose **Change Duration…** to set a new timer or **Stop** to end early. Normal sleep returns automatically when time is up. Closing the app does not cancel the timer. Restarting the Mac ends the session.
+
+## Touch ID
+
+On a Mac with Touch ID set up, the first Start offers fingerprint approval. Enabling it makes a one-time, explicit change to `/etc/pam.d/sudo_local`, using Apple's `pam_tid.so`. **This also enables Touch ID for other sudo commands on this Mac.** Allow macOS’s request for Stay Awake to administer your computer when prompted. Setup preserves existing comments and refuses custom authentication rules. Automatic setup requires the `sudo_local` include used by macOS 14 and later; older systems can continue using password approval.
+
+Start and Stop then request Touch ID without storing your password or reusing sudo's cached credentials. If Touch ID is canceled or unavailable, you can explicitly choose **Use Password**. Stay Awake's menu also lets you choose either approval method. Choosing password approval in the app leaves the system's sudo configuration intact. To undo the system change, remove the two lines marked “Touch ID for sudo, enabled with consent in Stay Awake” from `/etc/pam.d/sudo_local` using an administrator account; leave all other contents intact.
 
 ## Install
 
@@ -39,7 +45,7 @@ The native Swift/AppKit app validates the duration and asks macOS for administra
 
 Every five seconds, the daemon checks the deadline and boot session. At expiry or after a restart, it runs `pmset -a disablesleep 0`, removes its plist, and unloads itself. If restoring sleep fails, it retries. Starting another session replaces the previous timer. An existing sleep override from another tool is not replaced automatically.
 
-The duration can be one minute to seven days. Expiry may take up to five extra seconds. The app needs administrator approval each time it changes the setting; it does not store your password or install a permanent privileged helper.
+The duration can be one minute to seven days. Expiry may take up to five extra seconds. The app asks for approval each time it changes the setting; it does not store your password or install a permanent privileged helper.
 
 ## Remove
 
@@ -60,6 +66,6 @@ python3 -m unittest discover -s tests -v
 python3 scripts/build.py --test-ui
 ```
 
-The native UI checks exercise the hour/minute controls, validation, and duration limits without changing power settings. Release builds run on both Apple silicon and Intel Macs.
+The native UI checks exercise the hour/minute controls, countdown, session transitions, validation, and duration limits without changing power settings. Release builds run on both Apple silicon and Intel Macs.
 
 MIT licensed.
