@@ -1,9 +1,12 @@
 """Exercise Touch ID setup with isolated PAM files, never the host configuration."""
+import errno
 import os
 from pathlib import Path
+import select
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -150,8 +153,9 @@ exec /bin/mv "$@"''',
                 result = self.run_setup()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stderr.strip(),
-                                 "macOS blocked Touch ID setup. Quit and reopen Stay Awake, retry, "
-                                 "and allow its request to administer this Mac. Password approval is still available.")
+                                 "macOS blocked Touch ID setup. Run setup in Terminal and allow its request "
+                                 "to administer this Mac. If access remains blocked, check Terminal's permissions "
+                                 "in System Settings > Privacy & Security. Password approval is still available.")
                 self.assertNotIn("mktemp:", result.stderr)
                 self.assertNotIn(".stay-awake-touch-id", result.stderr)
                 self.assertEqual(self.sudo.read_bytes(), sudo_original)
@@ -173,6 +177,101 @@ exec /bin/mv "$@"''',
         self.assertNotIn("mv:", result.stderr)
         self.assertEqual(self.local.read_bytes(), original)
         self.assertEqual(list(self.pam.glob(".stay-awake*")), [])
+
+
+class TerminalTouchIDSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.resources = self.root / "Resources '$(touch INJECTED)'"
+        self.resources.mkdir()
+        self.setup_script = self.resources / "enable-touch-id.sh"
+        self.setup_script.write_text("#!/bin/sh\nexit 99\n")
+        self.log = self.root / "sudo-arguments"
+        self.env = dict(os.environ, TEST_SUDO_RESULT="0", TEST_SUDO_LOG=str(self.log))
+        mock_sudo = self.root / "mock-sudo"
+        mock_sudo.write_text('#!/bin/sh\nprintf "%s\\0" "$@" > "$TEST_SUDO_LOG"\nexit "$TEST_SUDO_RESULT"\n')
+        mock_sudo.chmod(0o755)
+        source = (ROOT / "src/Set Up Touch ID.command").read_text()
+        self.command = self.resources / "Set Up Touch ID.command"
+        self.command.write_text(source.replace("/usr/bin/sudo", str(mock_sudo)))
+        self.command.chmod(0o755)
+
+    def run_in_terminal(self, response):
+        # The pseudo-terminal belongs only to this test's mocked setup process.
+        master, slave = os.openpty()
+        process = subprocess.Popen([str(self.command)], stdin=slave, stdout=slave, stderr=slave,
+                                   cwd=self.root, env=self.env)
+        os.close(slave)
+        output = bytearray()
+        responded = False
+        deadline = time.monotonic() + 5
+        try:
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([master], [], [], 0.1)
+                if not readable:
+                    if process.poll() is not None:
+                        break
+                    continue
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if not responded and b"(y/N): " in output:
+                    os.write(master, response)
+                    responded = True
+            result = process.wait(timeout=1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+        return result, output.decode()
+
+    def test_refuses_nonterminal_input_without_running_sudo(self):
+        result = subprocess.run([str(self.command)], input="y\n", capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("in Terminal", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_confirmation_defaults_to_no(self):
+        for response in [b"\n", b"n\n", b"yes\n"]:
+            with self.subTest(response=response):
+                result, output = self.run_in_terminal(response)
+                self.assertEqual(result, 0, output)
+                self.assertIn("Setup canceled", output)
+                self.assertFalse(self.log.exists())
+
+    def test_explicit_confirmation_runs_only_the_sibling_setup(self):
+        result, output = self.run_in_terminal(b"y\n")
+        self.assertEqual(result, 0, output)
+        self.assertIn("Stay Awake and all sudo commands", output)
+        self.assertIn("administrator password directly into sudo", output)
+        self.assertIn("Touch ID setup is complete", output)
+        self.assertEqual(self.log.read_bytes().split(b"\0")[:-1],
+                         [b"-k", b"--", b"/bin/sh", os.fsencode(self.setup_script.resolve())])
+        self.assertFalse((self.root / "INJECTED").exists())
+
+    def test_failed_sudo_reports_failure_without_claiming_success(self):
+        self.env["TEST_SUDO_RESULT"] = "1"
+        result, output = self.run_in_terminal(b"y\n")
+        self.assertEqual(result, 1, output)
+        self.assertIn("Touch ID setup did not complete", output)
+        self.assertIn("password approval in Stay Awake", output)
+        self.assertNotIn("Touch ID setup is complete", output)
+
+    def test_missing_sibling_setup_does_not_request_authorization(self):
+        self.setup_script.unlink()
+        result, output = self.run_in_terminal(b"y\n")
+        self.assertNotEqual(result, 0)
+        self.assertIn("Touch ID setup is missing", output)
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

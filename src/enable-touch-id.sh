@@ -54,7 +54,7 @@ if [ -f "$local_config" ]; then
 fi
 
 setup_blocked() {
-    echo 'macOS blocked Touch ID setup. Quit and reopen Stay Awake, retry, and allow its request to administer this Mac. Password approval is still available.' >&2
+    echo "macOS blocked Touch ID setup. Run setup in Terminal and allow its request to administer this Mac. If access remains blocked, check Terminal's permissions in System Settings > Privacy & Security. Password approval is still available." >&2
     exit 1
 }
 

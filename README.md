@@ -4,13 +4,15 @@ A tiny Mac app that asks how long to keep your laptop running, even with the lid
 
 1. Open Spotlight and search **Stay Awake** or **caffeinate**.
 2. Choose **Hours** and **Minutes** with the native up/down controls, then click **Start**. You can also use the arrow keys or enter numbers directly.
-3. To switch from password approval, click **Set Up Touch ID…** in the window and confirm **Enable Touch ID**. Enter your administrator password for setup and allow the macOS administration request. Once the window says **Approve with Touch ID**, Start and Stop use your fingerprint.
+3. Approve with your password or choose **Set Up Touch ID…** for fingerprint approval.
 
 After approval, the app shows **Stay Awake is on** and a live countdown. Reopening the app shows the time remaining in the same session. Choose **Change Duration…** to set a new timer or **Stop** to end early. Normal sleep returns automatically when time is up. Closing the app does not cancel the timer. Restarting the Mac ends the session.
 
 ## Touch ID
 
-On a Mac with Touch ID set up, the first Start offers fingerprint approval. Enabling it makes a one-time, explicit change to `/etc/pam.d/sudo_local`, using Apple's `pam_tid.so`. **This also enables Touch ID for other sudo commands on this Mac.** Allow macOS’s request for Stay Awake to administer your computer when prompted. Setup preserves existing comments and refuses custom authentication rules. Automatic setup requires the `sudo_local` include used by macOS 14 and later; older systems can continue using password approval.
+Choose **Set Up Touch ID… → Open Terminal**. **This also enables Touch ID for other sudo commands on this Mac.** In Terminal, type `y`, press Return, and enter your Mac password when prompted. Allow the macOS administration request if it appears. Once Stay Awake shows **Approve with Touch ID**, click **Start**. Setup by itself never starts or changes a timer.
+
+The one-time setup uses Apple's `pam_tid.so` in `/etc/pam.d/sudo_local`. It preserves existing comments and refuses custom authentication rules. Setup requires the `sudo_local` include used by macOS 14 and later. Older systems can continue using password approval.
 
 Start and Stop then request Touch ID without storing your password or reusing sudo's cached credentials. If Touch ID is canceled or unavailable, you can explicitly choose **Use Password**. Stay Awake's menu also lets you choose either approval method. Choosing password approval in the app leaves the system's sudo configuration intact. To undo the system change, remove the two lines marked “Touch ID for sudo, enabled with consent in Stay Awake” from `/etc/pam.d/sudo_local` using an administrator account; leave all other contents intact.
 

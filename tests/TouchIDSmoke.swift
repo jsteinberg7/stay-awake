@@ -16,6 +16,24 @@ func runTouchIDSmokeTests(_ app: AppDelegate) {
     app.updateApprovalControls(preferred: true, configured: true)
     check(app.approvalButton.action != setupAction && app.approvalLabel.stringValue.contains("Touch ID"),
           "Successful setup must show the active approval method and offer password switching")
+    let suite = "StayAwakeTests." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
+    preferences.set(false, forKey: "useTouchID")
+    app.awaitingTouchIDSetup = true
+    app.updateApprovalControls(preferred: false, configured: false)
+    app.checkTouchIDSetup(configured: false, defaults: preferences)
+    check(app.awaitingTouchIDSetup && !preferences.bool(forKey: "useTouchID")
+          && app.approvalLabel.stringValue.contains("Terminal"),
+          "Launching Terminal alone must not enable fingerprint approval")
+    let previousSession = app.session
+    app.checkTouchIDSetup(configured: true, defaults: preferences)
+    check(!app.awaitingTouchIDSetup && preferences.bool(forKey: "useTouchID")
+          && app.approvalLabel.stringValue.contains("Touch ID") && app.session == previousSession,
+          "Verified setup must switch approval without changing the timer")
+    preferences.set(false, forKey: "useTouchID")
+    app.checkTouchIDSetup(configured: true, defaults: preferences)
+    check(!preferences.bool(forKey: "useTouchID"), "Existing system rules must respect password preference")
     app.updateApprovalControls()
     let rule = ["auth", "sufficient", "pam_tid.so"]
     check(TouchIDSupport.hasRule("\n auth\tsufficient pam_tid.so # enabled\n", fields: rule),

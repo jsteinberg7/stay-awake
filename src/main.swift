@@ -154,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var sessionReader: () throws -> TimerSession? = { try TimerSession.read() }
     var controllerRunner: ((String) -> Bool)?
     var operationInProgress = false
+    var awaitingTouchIDSetup = false
     var authorizationChoice: (() -> ApprovalMethod)?
     var touchIDRunner: ((String, [String], @escaping (TouchIDResult) -> Void) -> Void)?
     var passwordRunner: ((String) -> Bool)?
@@ -330,7 +331,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func timerFired(_ timer: Timer) { refreshSession() }
+    @objc private func timerFired(_ timer: Timer) {
+        if awaitingTouchIDSetup {
+            checkTouchIDSetup(configured: TouchIDSupport.isConfigured)
+        }
+        refreshSession()
+    }
+
+    func checkTouchIDSetup(configured: Bool, defaults: UserDefaults = .standard) {
+        guard awaitingTouchIDSetup && configured else { return }
+        awaitingTouchIDSetup = false
+        defaults.set(true, forKey: "useTouchID")
+        updateApprovalControls(preferred: true, configured: true)
+    }
 
     func refreshSession(now: Date = Date()) {
         do {
@@ -404,6 +417,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func updateApprovalControls(preferred: Bool = UserDefaults.standard.bool(forKey: "useTouchID"),
                                 configured: Bool = TouchIDSupport.isConfigured) {
+        if awaitingTouchIDSetup {
+            approvalLabel.stringValue = "Finish setup in Terminal"
+            approvalButton.title = "Use Password"
+            approvalButton.action = #selector(usePassword)
+            return
+        }
         let enabled = preferred && configured
         approvalLabel.stringValue = enabled ? "Approve with Touch ID" : "Approve with password"
         approvalButton.title = enabled ? "Use Password" : (configured ? "Use Touch ID" : "Set Up Touch ID…")
@@ -424,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func usePassword() {
         guard !operationInProgress else { return }
+        awaitingTouchIDSetup = false
         UserDefaults.standard.set(false, forKey: "useTouchID")
         updateApprovalControls()
     }
@@ -438,26 +458,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.messageText = "Use Touch ID for Stay Awake?"
         alert.informativeText = configured
             ? "Approve Start and Stop with your fingerprint. You can switch back to password approval from the Stay Awake menu."
-            : "One-time setup enables Touch ID for Stay Awake and other sudo commands on this Mac. macOS will ask for your administrator password and permission for Stay Awake to administer this Mac. Your password is never stored."
-        alert.addButton(withTitle: configured ? "Use Touch ID" : "Enable Touch ID")
+            : "This enables Touch ID for Stay Awake and other sudo commands on this Mac. In Terminal, type y, press Return, and enter your Mac password. Allow the administration request if prompted, then return here."
+        alert.addButton(withTitle: configured ? "Use Touch ID" : "Open Terminal")
         alert.addButton(withTitle: "Use Password")
         alert.addButton(withTitle: "Cancel")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             if !configured {
-                guard let path = Bundle.main.path(forResource: "enable-touch-id", ofType: "sh") else {
-                    showError("The app is missing Touch ID setup. Please reinstall Stay Awake.")
+                guard let setup = Bundle.main.url(forResource: "Set Up Touch ID", withExtension: "command") else {
+                    showError("Please reinstall Stay Awake.", title: "Touch ID setup is missing")
                     return .cancel
                 }
-                guard runPasswordCommand("/bin/sh " + shellQuote(path), settingUpTouchID: true) else { return .cancel }
-                guard TouchIDSupport.isConfigured else {
-                    showError("Touch ID setup could not be verified. You can still use password approval.")
-                    return .cancel
+                awaitingTouchIDSetup = true
+                let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+                NSWorkspace.shared.open([setup], withApplicationAt: terminal, configuration: .init()) { _, error in
+                    guard let error else { return }
+                    DispatchQueue.main.async {
+                        self.awaitingTouchIDSetup = false
+                        self.updateApprovalControls()
+                        self.showError(error.localizedDescription, title: "Couldn’t open Terminal")
+                    }
                 }
+                // Waiting for setup must never queue a later Start or Stop.
+                return .cancel
             }
+            awaitingTouchIDSetup = false
             UserDefaults.standard.set(true, forKey: "useTouchID")
             return .touchID
         case .alertSecondButtonReturn:
+            awaitingTouchIDSetup = false
             UserDefaults.standard.set(false, forKey: "useTouchID")
             return .password
         default: return .cancel
@@ -466,6 +495,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func chooseApproval() -> ApprovalMethod {
         if let authorizationChoice { return authorizationChoice() }
+        if awaitingTouchIDSetup {
+            checkTouchIDSetup(configured: TouchIDSupport.isConfigured)
+            if awaitingTouchIDSetup {
+                let alert = NSAlert()
+                alert.messageText = "Touch ID setup is still pending"
+                alert.informativeText = "Finish setup in Terminal, or use your password for this request."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Use Password Once")
+                return alert.runModal() == .alertSecondButtonReturn ? .password : .cancel
+            }
+        }
         let preference = UserDefaults.standard.object(forKey: "useTouchID") as? Bool
         if (preference == nil && TouchIDSupport.isAvailable) ||
             (preference == true && !TouchIDSupport.isConfigured) {
@@ -527,23 +567,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private func runPasswordCommand(_ command: String, settingUpTouchID: Bool = false) -> Bool {
+    private func runPasswordCommand(_ command: String) -> Bool {
         if let passwordRunner { return passwordRunner(command) }
-        let errorTitle = settingUpTouchID ? "Couldn’t enable Touch ID" : "Couldn’t update sleep settings"
-        let prompt = settingUpTouchID
-            ? " with prompt \"Enter your password once to set up Touch ID for Stay Awake and other sudo commands.\""
-            : ""
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        guard let script = NSAppleScript(source: "do shell script \"\(escaped)\"\(prompt) with administrator privileges") else {
-            showError("Could not request administrator access.", title: errorTitle)
+        guard let script = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges") else {
+            showError("Could not request administrator access.")
             return false
         }
         var error: NSDictionary?
         script.executeAndReturnError(&error)
         if let error {
             if (error[NSAppleScript.errorNumber] as? Int) != -128 {
-                showError(error[NSAppleScript.errorMessage] as? String ?? "Could not complete the request.", title: errorTitle)
+                showError(error[NSAppleScript.errorMessage] as? String ?? "Could not complete the request.")
             }
             return false
         }

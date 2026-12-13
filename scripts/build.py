@@ -29,6 +29,22 @@ def controller_source():
     return (ROOT / "src/controller.sh").read_text().replace("@@TIMER_PLIST@@", xml)
 
 
+def build_icon(resources):
+    source = ROOT / "assets/StayAwake.png"
+    with tempfile.TemporaryDirectory() as temporary:
+        iconset = Path(temporary) / "StayAwake.iconset"
+        iconset.mkdir()
+        for size in (16, 32, 128, 256, 512):
+            for scale in (1, 2):
+                pixels = str(size * scale)
+                suffix = "@2x" if scale == 2 else ""
+                output = iconset / f"icon_{size}x{size}{suffix}.png"
+                subprocess.run(["sips", "-z", pixels, pixels, str(source), "--out", str(output)],
+                               check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["iconutil", "-c", "icns", str(iconset),
+                        "-o", str(resources / "StayAwake.icns")], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--test-ui", action="store_true", help="Exercise native duration controls without changing power settings")
@@ -49,11 +65,14 @@ def main():
     subprocess.run(["xcrun", "lipo", "-create", *slices, "-output", str(binaries / "StayAwake")], check=True)
     (resources / "controller.sh").write_text(controller_source())
     shutil.copyfile(ROOT / "src/enable-touch-id.sh", resources / "enable-touch-id.sh")
+    shutil.copy(ROOT / "src/Set Up Touch ID.command", resources)
+    build_icon(resources)
     info_path = APP / "Contents/Info.plist"
     info = dict(CFBundleIdentifier="io.github.stay-awake.app",
                 CFBundleName="Stay Awake", CFBundleDisplayName="Stay Awake",
                 CFBundleExecutable="StayAwake", CFBundlePackageType="APPL",
-                CFBundleShortVersionString="1.3.2", CFBundleVersion="8",
+                CFBundleIconFile="StayAwake.icns",
+                CFBundleShortVersionString="1.3.3", CFBundleVersion="9",
                 NSSystemAdministrationUsageDescription="Stay Awake needs permission to enable Touch ID for administrator approval. This also enables Touch ID for other sudo commands.",
                 NSPrincipalClass="NSApplication", NSHighResolutionCapable=True,
                 LSApplicationCategoryType="public.app-category.utilities",
