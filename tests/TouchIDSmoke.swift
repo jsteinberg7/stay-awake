@@ -6,6 +6,17 @@ func runTouchIDSmokeTests(_ app: AppDelegate) {
         guard condition() else { fatalError(message) }
     }
 
+    app.updateApprovalControls(preferred: false, configured: false)
+    check(!app.approvalButton.isHidden && app.approvalButton.title == "Set Up Touch ID…",
+          "A saved password choice must leave Touch ID setup visible")
+    let setupAction = app.approvalButton.action
+    app.updateApprovalControls(preferred: true, configured: false)
+    check(app.approvalButton.action == setupAction && app.approvalLabel.stringValue.contains("password"),
+          "Missing system configuration must offer setup even with a saved Touch ID preference")
+    app.updateApprovalControls(preferred: true, configured: true)
+    check(app.approvalButton.action != setupAction && app.approvalLabel.stringValue.contains("Touch ID"),
+          "Successful setup must show the active approval method and offer password switching")
+    app.updateApprovalControls()
     let rule = ["auth", "sufficient", "pam_tid.so"]
     check(TouchIDSupport.hasRule("\n auth\tsufficient pam_tid.so # enabled\n", fields: rule),
           "Active Touch ID rules must support whitespace and trailing comments")
@@ -115,7 +126,7 @@ func runTouchIDSmokeTests(_ app: AppDelegate) {
     var completions: [Bool] = []
     app.runController("start 7200") { completions.append($0) }
     check(app.operationInProgress && completions.isEmpty, "Approval must remain pending until the runner completes")
-    check(!app.startButton.isEnabled && !app.stopButton.isEnabled && !app.cancelButton.isEnabled,
+    check(!app.startButton.isEnabled && !app.stopButton.isEnabled && !app.cancelButton.isEnabled && !app.approvalButton.isEnabled,
           "Pending approval must disable action buttons")
     check(!app.hours.field.isEnabled && !app.minutes.field.isEnabled, "Pending approval must disable duration edits")
     app.refreshSession()

@@ -145,6 +145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let countdownView = NSStackView()
     let stopButton = NSButton(title: "Stop", target: nil, action: nil)
     let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    let approvalLabel = NSTextField(labelWithString: "")
+    let approvalButton = NSButton(title: "", target: nil, action: nil)
     var refreshTimer: Timer?
     var session: TimerSession?
     var editingDuration = false
@@ -185,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(editItem)
         NSApp.mainMenu = menu
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 282),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 316),
                           styleMask: [.titled, .closable, .miniaturizable],
                           backing: .buffered, defer: false)
         window.title = "Stay Awake"
@@ -205,6 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.font = .systemFont(ofSize: 12)
         status.textColor = .secondaryLabelColor
         status.preferredMaxLayoutWidth = 352
+        approvalButton.target = self
+        approvalButton.bezelStyle = .rounded
+        updateApprovalControls()
 
         countdown.font = .monospacedDigitSystemFont(ofSize: 44, weight: .medium)
         countdown.setAccessibilityLabel("Time remaining")
@@ -235,7 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         buttons.orientation = .horizontal
         buttons.spacing = 8
 
-        for view in [title, subtitle, duration, countdownView, status, buttons] {
+        for view in [title, subtitle, duration, countdownView, status, approvalLabel, approvalButton, buttons] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -251,6 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             status.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             status.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             status.topAnchor.constraint(equalTo: duration.bottomAnchor, constant: 18),
+            approvalLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            approvalLabel.centerYAnchor.constraint(equalTo: approvalButton.centerYAnchor),
+            approvalButton.trailingAnchor.constraint(equalTo: buttons.trailingAnchor),
+            approvalButton.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -19),
             buttons.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
@@ -342,6 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func renderSession(now: Date = Date()) {
         defer {
             stopButton.isEnabled = !operationInProgress
+            approvalButton.isEnabled = !operationInProgress
             cancelButton.isEnabled = !operationInProgress
             hours.field.isEnabled = !operationInProgress
             hours.stepper.isEnabled = !operationInProgress
@@ -392,19 +402,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) { refreshTimer?.invalidate() }
 
+    func updateApprovalControls(preferred: Bool = UserDefaults.standard.bool(forKey: "useTouchID"),
+                                configured: Bool = TouchIDSupport.isConfigured) {
+        let enabled = preferred && configured
+        approvalLabel.stringValue = enabled ? "Approve with Touch ID" : "Approve with password"
+        approvalButton.title = enabled ? "Use Password" : (configured ? "Use Touch ID" : "Set Up Touch ID…")
+        approvalButton.action = enabled ? #selector(usePassword) : #selector(enableTouchID)
+    }
+
     @objc private func enableTouchID() {
         guard !operationInProgress else { return }
+        operationInProgress = true
+        renderSession()
+        defer {
+            operationInProgress = false
+            updateApprovalControls()
+            renderSession()
+        }
         _ = configureTouchID()
     }
 
     @objc private func usePassword() {
         guard !operationInProgress else { return }
         UserDefaults.standard.set(false, forKey: "useTouchID")
+        updateApprovalControls()
     }
 
     private func configureTouchID() -> ApprovalMethod {
         guard TouchIDSupport.isAvailable else {
-            showError("Touch ID is unavailable. Set up a fingerprint in System Settings, or use password approval.")
+            showError("Try again after unlocking your Mac with your password, or check your fingerprints in System Settings.", title: "Touch ID is unavailable")
             return .cancel
         }
         let configured = TouchIDSupport.isConfigured
@@ -423,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     showError("The app is missing Touch ID setup. Please reinstall Stay Awake.")
                     return .cancel
                 }
-                guard runPasswordCommand("/bin/sh " + shellQuote(path), errorTitle: "Couldn’t enable Touch ID") else { return .cancel }
+                guard runPasswordCommand("/bin/sh " + shellQuote(path), settingUpTouchID: true) else { return .cancel }
                 guard TouchIDSupport.isConfigured else {
                     showError("Touch ID setup could not be verified. You can still use password approval.")
                     return .cancel
@@ -440,13 +466,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func chooseApproval() -> ApprovalMethod {
         if let authorizationChoice { return authorizationChoice() }
-        if UserDefaults.standard.object(forKey: "useTouchID") == nil && TouchIDSupport.isAvailable {
+        let preference = UserDefaults.standard.object(forKey: "useTouchID") as? Bool
+        if (preference == nil && TouchIDSupport.isAvailable) ||
+            (preference == true && !TouchIDSupport.isConfigured) {
+            defer { updateApprovalControls() }
             return configureTouchID()
         }
-        guard UserDefaults.standard.bool(forKey: "useTouchID") else { return .password }
-        // Keep the explicit password fallback available if biometrics are locked
-        // or another tool has removed the system's Touch ID configuration.
-        return .touchID
+        return preference == true ? .touchID : .password
     }
 
     func runController(_ arguments: String, completion: @escaping (Bool) -> Void) {
@@ -501,11 +527,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private func runPasswordCommand(_ command: String, errorTitle: String = "Couldn’t update sleep settings") -> Bool {
+    private func runPasswordCommand(_ command: String, settingUpTouchID: Bool = false) -> Bool {
         if let passwordRunner { return passwordRunner(command) }
+        let errorTitle = settingUpTouchID ? "Couldn’t enable Touch ID" : "Couldn’t update sleep settings"
+        let prompt = settingUpTouchID
+            ? " with prompt \"Enter your password once to set up Touch ID for Stay Awake and other sudo commands.\""
+            : ""
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        guard let script = NSAppleScript(source: "do shell script \"\(escaped)\" with administrator privileges") else {
+        guard let script = NSAppleScript(source: "do shell script \"\(escaped)\"\(prompt) with administrator privileges") else {
             showError("Could not request administrator access.", title: errorTitle)
             return false
         }

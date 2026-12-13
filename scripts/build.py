@@ -53,7 +53,7 @@ def main():
     info = dict(CFBundleIdentifier="io.github.stay-awake.app",
                 CFBundleName="Stay Awake", CFBundleDisplayName="Stay Awake",
                 CFBundleExecutable="StayAwake", CFBundlePackageType="APPL",
-                CFBundleShortVersionString="1.3.1", CFBundleVersion="7",
+                CFBundleShortVersionString="1.3.2", CFBundleVersion="8",
                 NSSystemAdministrationUsageDescription="Stay Awake needs permission to enable Touch ID for administrator approval. This also enables Touch ID for other sudo commands.",
                 NSPrincipalClass="NSApplication", NSHighResolutionCapable=True,
                 LSApplicationCategoryType="public.app-category.utilities",

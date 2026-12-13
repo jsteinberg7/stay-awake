@@ -4,7 +4,7 @@ A tiny Mac app that asks how long to keep your laptop running, even with the lid
 
 1. Open Spotlight and search **Stay Awake** or **caffeinate**.
 2. Choose **Hours** and **Minutes** with the native up/down controls, then click **Start**. You can also use the arrow keys or enter numbers directly.
-3. Choose **Enable Touch ID** for fingerprint approval, or **Use Password**. Touch ID setup asks for your administrator password and macOS administration permission once.
+3. To switch from password approval, click **Set Up Touch ID…** in the window and confirm **Enable Touch ID**. Enter your administrator password for setup and allow the macOS administration request. Once the window says **Approve with Touch ID**, Start and Stop use your fingerprint.
 
 After approval, the app shows **Stay Awake is on** and a live countdown. Reopening the app shows the time remaining in the same session. Choose **Change Duration…** to set a new timer or **Stop** to end early. Normal sleep returns automatically when time is up. Closing the app does not cancel the timer. Restarting the Mac ends the session.
 
